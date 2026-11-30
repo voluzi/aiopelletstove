@@ -13,6 +13,7 @@ from aiopelletstove import (
     PelletStoveValueError,
     PowerResult,
     PowerState,
+    client,
 )
 from aiopelletstove import registers as r
 
@@ -20,9 +21,31 @@ URL = "http://stove.example/ajax/get-registers"
 SET_URL = "http://stove.example/ajax/set-register"
 
 
-async def test_state_uses_one_request_per_category(http, frames):
-    for category in (2, 11, 5):
-        http.post(URL, payload=frames[category])
+@pytest.fixture(autouse=True)
+def request_clock(monkeypatch):
+    now = 0.0
+
+    def clock():
+        return now
+
+    async def sleep(seconds):
+        nonlocal now
+        await asyncio.sleep(0)
+        now += seconds
+
+    monkeypatch.setattr(client, "monotonic", clock)
+    monkeypatch.setattr(client, "sleep", sleep)
+    return clock, sleep
+
+
+def _mock_register_reads(http, frames):
+    http.post(
+        URL, callback=lambda url, **kw: _register_reply(kw["data"], frames), repeat=True
+    )
+
+
+async def test_state_decodes_all_categories(http, frames):
+    _mock_register_reads(http, frames)
     async with PelletStove("stove.example") as stove:
         state = await stove.async_get_state()
     assert state.air_temperature == 21.5
@@ -34,10 +57,6 @@ async def test_state_uses_one_request_per_category(http, frames):
     assert state.ignition_count == 766
     assert state.fan2_regulation.value == "2"
     assert state.fan3_regulation.value == "auto"
-    calls = [call for group in http.requests.values() for call in group]
-    assert [call.kwargs["data"] for call in calls] == [
-        {"key": "020", "category": str(cat)} for cat in (2, 11, 5)
-    ]
 
 
 def _register_reply(data, frames):
@@ -69,14 +88,14 @@ async def test_concurrent_poll_power_and_write_never_overlap(http, frames):
     assert peak == 1
 
 
-async def test_requests_observe_minimum_idle_gaps(http, frames):
-    clock = asyncio.get_running_loop().time
+async def test_requests_observe_minimum_idle_gaps(http, frames, request_clock):
+    clock, sleep = request_clock
     requests = []
 
     async def respond(url, **kwargs):
         data = kwargs["data"]
         start = clock()
-        await asyncio.sleep(0.025)
+        await sleep(0.025)
         requests.append((data["key"], start, clock()))
         return _register_reply(data, frames)
 
@@ -88,26 +107,24 @@ async def test_requests_observe_minimum_idle_gaps(http, frames):
         await stove.async_toggle_power()
         await stove.async_read(r.POWER_STATE)
 
-    assert [key for key, _, _ in requests] == ["020", "002", "020", "022", "020"]
-    for (_, _, end), (_, start, _), gap in zip(
-        requests[:-1], requests[1:], (0.1, 0.15, 0.1, 0.15), strict=True
-    ):
-        assert start - end >= gap - 0.005
+    for (key, _, end), (_, start, _) in zip(requests[:-1], requests[1:], strict=True):
+        gap = 0.1 if key == "020" else 0.15
+        assert start - end >= gap - 1e-9
 
 
 @pytest.mark.parametrize(
     "command,args,expected",
     [
-        (PelletStove.async_set_power, (True,), [("020", "2"), ("022", None)]),
+        (PelletStove.async_set_power, (True,), [("020", "2")] * 2 + [("022", None)]),
         (
             PelletStove.async_write,
             (r.TARGET_TEMPERATURE, 24),
-            [("002", None), ("020", "2")],
+            [("002", None)] + [("020", "2")] * 2,
         ),
         (
             PelletStove.async_set_fan_regulation,
             ("fan2", "4"),
-            [("020", "11"), ("002", None), ("020", "11")],
+            [("020", "11")] * 2 + [("002", None)] + [("020", "11")] * 2,
         ),
     ],
     ids=["power", "write", "fan"],
@@ -137,13 +154,12 @@ async def test_concurrent_read_cannot_interleave_with_command(
     http.post(SET_URL, callback=respond, repeat=True)
     async with PelletStove("stove.example") as stove, asyncio.timeout(5):
         await asyncio.gather(command(stove, *args), concurrent_read(stove))
-    assert requests == [*expected, ("020", "5")]
+    assert requests == expected + [("020", "5")] * 2
 
 
 async def test_off_state_zeroes_stale_values(http, frames):
     frames[2]["ram"][2][2] = 0
-    for cat in (2, 11):
-        http.post(URL, payload=frames[cat])
+    _mock_register_reads(http, frames)
     async with PelletStove("stove.example") as stove:
         state = await stove.async_get_state(include_diagnostics=False)
     assert (state.current_power, state.flue_temperature, state.fan_speed) == (0, 0, 0)
@@ -154,7 +170,7 @@ async def test_off_state_zeroes_stale_values(http, frames):
 @pytest.mark.parametrize("state", range(10))
 @pytest.mark.parametrize("on", [True, False])
 async def test_absolute_power_only_toggles_when_needed(http, state, on):
-    http.post(URL, payload={"ram": [[0, 33, state]], "eep": []})
+    http.post(URL, payload={"ram": [[0, 33, state]], "eep": []}, repeat=2)
     blocked = state in {6, 7, 8, 9}
     should_toggle = not blocked and ((state in {1, 2, 3, 4, 5}) != on)
     if should_toggle:
@@ -170,7 +186,7 @@ async def test_absolute_power_only_toggles_when_needed(http, state, on):
         else PowerResult.UNCHANGED
     )
     calls = [call for group in http.requests.values() for call in group]
-    assert len(calls) == 1 + should_toggle
+    assert len(calls) == 2 + should_toggle
     if should_toggle:
         assert calls[-1].kwargs["data"] == {"key": "022"}
 
@@ -179,9 +195,9 @@ async def test_absolute_power_only_toggles_when_needed(http, state, on):
     "which,value,expected", [("fan2", "4", 100), ("fan3", "1", 18)]
 )
 async def test_fan_write_preserves_other_channel(http, which, value, expected):
-    http.post(URL, payload={"ram": [], "eep": [[1, 126, 98]]})
+    http.post(URL, payload={"ram": [], "eep": [[1, 126, 98]]}, repeat=2)
     http.post(SET_URL, payload={"result": True})
-    http.post(URL, payload={"ram": [], "eep": [[1, 126, expected]]})
+    http.post(URL, payload={"ram": [], "eep": [[1, 126, expected]]}, repeat=2)
     async with PelletStove("stove.example") as stove:
         await stove.async_set_fan_regulation(which, value)
     write = next(
@@ -245,7 +261,7 @@ async def test_transport_errors(http, error):
 
 
 async def test_missing_counter_high_byte_is_rejected(http):
-    http.post(URL, payload={"eep": [[1, 234, 1]], "ram": []})
+    http.post(URL, payload={"eep": [[1, 234, 1]], "ram": []}, repeat=2)
     async with PelletStove("stove.example") as stove:
         with pytest.raises(PelletStoveResponseError):
             await stove.async_read(r.TOTAL_HOURS)
@@ -263,7 +279,7 @@ async def test_device_rejection(http, operation):
 
 
 async def test_injected_session_remains_open(http, frames):
-    http.post(URL, payload=frames[2])
+    http.post(URL, payload=frames[2], repeat=2)
     async with aiohttp.ClientSession() as session:
         async with PelletStove("stove.example", session=session) as stove:
             assert await stove.async_read(r.TARGET_TEMPERATURE) == 23
@@ -275,7 +291,7 @@ async def test_injected_session_remains_open(http, frames):
 )
 async def test_write_returns_confirmed_readback(http, register, value, raw):
     http.post(SET_URL, payload={"result": True})
-    http.post(URL, payload={"ram": [], "eep": [[1, register.reg_id, raw]]})
+    http.post(URL, payload={"ram": [], "eep": [[1, register.reg_id, raw]]}, repeat=2)
     async with PelletStove("stove.example") as stove:
         assert await stove.async_write(register, value) == value
     write_calls = next(
@@ -315,12 +331,12 @@ async def test_http_status_failure(http):
 @pytest.mark.parametrize("raw", [-1, 10, 42])
 @pytest.mark.parametrize("on", [False, True])
 async def test_unknown_power_state_never_auto_toggles(http, raw, on):
-    http.post(URL, payload={"ram": [[0, 33, raw]], "eep": []})
+    http.post(URL, payload={"ram": [[0, 33, raw]], "eep": []}, repeat=2)
     async with PelletStove("stove.example") as stove:
         outcome = await stove.async_set_power(on)
     assert outcome.result == PowerResult.BLOCKED
     calls = [call for group in http.requests.values() for call in group]
-    assert len(calls) == 1
+    assert len(calls) == 2
 
 
 @pytest.mark.parametrize(
@@ -333,8 +349,7 @@ def test_invalid_host_is_rejected(host):
 
 async def test_unknown_power_state_preserves_poll(http, frames):
     frames[2]["ram"][2][2] = 42
-    for category in (2, 11):
-        http.post(URL, payload=frames[category])
+    _mock_register_reads(http, frames)
     async with PelletStove("stove.example") as stove:
         state = await stove.async_get_state(include_diagnostics=False)
     assert state.power_state.label == "unknown_42"
@@ -348,8 +363,7 @@ async def test_unknown_power_state_preserves_poll(http, frames):
 )
 async def test_unknown_fan_channels_preserve_poll(http, frames, raw, fan2, fan3):
     frames[11]["eep"][3][2] = raw
-    for category in (2, 11):
-        http.post(URL, payload=frames[category])
+    _mock_register_reads(http, frames)
     async with PelletStove("stove.example") as stove:
         state = await stove.async_get_state(include_diagnostics=False)
     assert state.fan2_regulation == fan2
@@ -360,8 +374,7 @@ async def test_unknown_fan_channels_preserve_poll(http, frames, raw, fan2, fan3)
 
 async def test_nonzero_boolean_preserves_poll(http, frames):
     frames[11]["eep"][1][2] = 2
-    for category in (2, 11):
-        http.post(URL, payload=frames[category])
+    _mock_register_reads(http, frames)
     async with PelletStove("stove.example") as stove:
         state = await stove.async_get_state(include_diagnostics=False)
     assert state.buzzer is True
@@ -370,7 +383,7 @@ async def test_nonzero_boolean_preserves_poll(http, frames):
 
 @pytest.mark.parametrize("which,raw", [("fan2", 114), ("fan3", 103)])
 async def test_fan_write_rejects_unknown_other_channel(http, which, raw):
-    http.post(URL, payload={"ram": [], "eep": [[1, 126, raw]]})
+    http.post(URL, payload={"ram": [], "eep": [[1, 126, raw]]}, repeat=2)
     async with PelletStove("stove.example") as stove:
         with pytest.raises(PelletStoveValueError):
             await stove.async_set_fan_regulation(which, "4")
@@ -386,7 +399,7 @@ async def test_fan_write_rejects_unknown_other_channel(http, which, raw):
     ],
 )
 async def test_lost_toggle_acknowledgement_is_unknown_outcome(http, toggle_reply):
-    http.post(URL, payload={"ram": [[0, 33, 0]], "eep": []})
+    http.post(URL, payload={"ram": [[0, 33, 0]], "eep": []}, repeat=2)
     http.post(URL, **toggle_reply)
     async with PelletStove("stove.example") as stove:
         with pytest.raises(PelletStovePowerOutcomeUnknownError):
@@ -394,17 +407,22 @@ async def test_lost_toggle_acknowledgement_is_unknown_outcome(http, toggle_reply
 
 
 async def test_rejected_toggle_is_not_unknown_outcome(http):
-    http.post(URL, payload={"ram": [[0, 33, 0]], "eep": []})
+    http.post(URL, payload={"ram": [[0, 33, 0]], "eep": []}, repeat=2)
     http.post(URL, payload={"result": False})
     async with PelletStove("stove.example") as stove:
         with pytest.raises(PelletStoveRejectedError):
             await stove.async_set_power(True)
 
 
-async def test_failed_power_read_sends_no_toggle(http):
+@pytest.mark.parametrize("fail_after_activation", [False, True])
+async def test_failed_power_read_sends_no_toggle(http, fail_after_activation):
+    if fail_after_activation:
+        http.post(URL, payload={"ram": [[0, 33, 0]], "eep": []})
     http.post(URL, exception=aiohttp.ClientConnectionError())
     async with PelletStove("stove.example") as stove:
         with pytest.raises(PelletStoveConnectionError):
             await stove.async_set_power(True)
     calls = [call for group in http.requests.values() for call in group]
-    assert len(calls) == 1
+    assert [call.kwargs["data"]["key"] for call in calls] == ["020"] * (
+        1 + fail_after_activation
+    )

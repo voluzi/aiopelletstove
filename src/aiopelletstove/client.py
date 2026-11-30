@@ -1,7 +1,9 @@
 """Async HTTP client for the register protocol."""
 
 import asyncio
+from asyncio import sleep
 from collections.abc import Sequence
+from time import monotonic
 from types import TracebackType
 from typing import Literal, Self
 
@@ -32,6 +34,7 @@ from .models import (
 
 _READ_GAP = 0.1
 _WRITE_GAP = 0.15
+_CATEGORY_SETTLE_DELAY = 2.0
 
 
 class PelletStove:
@@ -64,6 +67,9 @@ class PelletStove:
         self._timeout = aiohttp.ClientTimeout(total=timeout)
         self._request_lock = asyncio.Lock()
         self._next_request_at = float("-inf")
+        self._active_category: tuple[int, float] | None = None
+        self._preferences: dict[str, r.Value] | None = None
+        self._diagnostics: dict[str, r.Value] | None = None
 
     async def __aenter__(self) -> Self:
         return self
@@ -81,14 +87,15 @@ class PelletStove:
         if self._owns_session and self._session is not None:
             await self._session.close()
             self._session = None
+            self._active_category = None
 
     async def _post_unlocked(
         self, path: str, data: dict[str, str]
     ) -> dict[str, object]:
-        loop = asyncio.get_running_loop()
-        while (now := loop.time()) < self._next_request_at:
+        self._active_category = None
+        while (now := monotonic()) < self._next_request_at:
             remaining = self._next_request_at - now
-            await asyncio.sleep(remaining)
+            await sleep(remaining)
         if self._session is None:
             self._session = aiohttp.ClientSession()
         try:
@@ -110,7 +117,7 @@ class PelletStove:
                 if data.get("key") in (API_KEY_SET_REGISTER, API_KEY_TOGGLE_POWER)
                 else _READ_GAP
             )
-            self._next_request_at = loop.time() + gap
+            self._next_request_at = monotonic() + gap
         if not isinstance(payload, dict):
             raise PelletStoveResponseError("Invalid stove response")
         if payload.get("result") is False:
@@ -144,6 +151,23 @@ class PelletStove:
                 result[(mem, row[1])] = row[2]
         return result
 
+    async def _read_category_unlocked(
+        self, category: int, *, reuse_active: bool
+    ) -> dict[tuple[r.Memory, int], int]:
+        active = self._active_category
+        if (
+            not reuse_active
+            or active is None
+            or active[0] != category
+            or monotonic() - active[1] < _CATEGORY_SETTLE_DELAY
+        ):
+            # The board serves cached rows before refreshing the selected category.
+            await self._fetch_category_unlocked(category)
+            await sleep(_CATEGORY_SETTLE_DELAY)
+        raw = await self._fetch_category_unlocked(category)
+        self._active_category = (category, monotonic())
+        return raw
+
     @staticmethod
     def _decode_register(
         reg: r.Register, raw: dict[tuple[r.Memory, int], int]
@@ -157,21 +181,33 @@ class PelletStove:
         return r.decode(reg, value)
 
     async def async_read_many(self, regs: Sequence[r.Register]) -> dict[str, r.Value]:
-        """Fetch each distinct category once, rejecting incomplete responses."""
-        raw: dict[tuple[r.Memory, int], int] = {}
-        for category in dict.fromkeys(reg.category for reg in regs):
-            async with self._request_lock:
-                raw.update(await self._fetch_category_unlocked(category))
-        return {reg.name: self._decode_register(reg, raw) for reg in regs}
+        """Refresh each distinct category, rejecting incomplete responses."""
+        async with self._request_lock:
+            return await self._read_many_unlocked(regs)
 
     async def async_read(self, reg: r.Register) -> r.Value:
         async with self._request_lock:
             return await self._read_unlocked(reg)
 
+    async def _read_many_unlocked(
+        self, regs: Sequence[r.Register], *, reuse_active: bool = False
+    ) -> dict[str, r.Value]:
+        raw = {
+            category: await self._read_category_unlocked(
+                category, reuse_active=reuse_active
+            )
+            for category in dict.fromkeys(reg.category for reg in regs)
+        }
+        try:
+            return {
+                reg.name: self._decode_register(reg, raw[reg.category]) for reg in regs
+            }
+        except PelletStoveResponseError:
+            self._active_category = None
+            raise
+
     async def _read_unlocked(self, reg: r.Register) -> r.Value:
-        return self._decode_register(
-            reg, await self._fetch_category_unlocked(reg.category)
-        )
+        return (await self._read_many_unlocked((reg,)))[reg.name]
 
     async def _write_unlocked(self, reg: r.Register, value: r.Value) -> r.Value:
         raw = r.encode(reg, value)
@@ -186,7 +222,10 @@ class PelletStove:
         )
         if response.get("result") is not True:
             raise PelletStoveResponseError("Write was not acknowledged")
-        return await self._read_unlocked(reg)
+        readback = await self._read_unlocked(reg)
+        if self._preferences is not None and reg in r.PREFERENCE_REGISTERS:
+            self._preferences[reg.name] = readback
+        return readback
 
     async def async_write(self, reg: r.Register, value: r.Value) -> r.Value:
         """Write and return the decoded readback."""
@@ -207,7 +246,7 @@ class PelletStove:
             return await self._toggle_unlocked()
 
     async def async_set_power(self, on: bool) -> PowerCommandOutcome:
-        """Toggle only when needed, judged from a read under the request lock.
+        """Toggle only when needed, judged from a fresh read under the lock.
 
         No toggle is sent for unknown states or ``TOGGLE_BLOCKED_STATES``.
         ``TOGGLED`` means the stove acknowledged the toggle; it typically
@@ -256,12 +295,30 @@ class PelletStove:
             packed = r.pack_fans(fan2, fan3)
             await self._write_unlocked(r.FAN_REGULATION, packed)
 
-    async def async_get_state(self, *, include_diagnostics: bool = True) -> StoveState:
-        """Fetch common/preferences and optionally the slow diagnostic counters."""
-        regs: tuple[r.Register, ...] = r.COMMON_REGISTERS + r.PREFERENCE_REGISTERS
-        if include_diagnostics:
-            regs += r.DIAGNOSTIC_REGISTERS
-        values = await self.async_read_many(regs)
+    async def async_get_state(
+        self,
+        *,
+        include_diagnostics: bool | Literal["cached"] = True,
+        include_preferences: bool = True,
+    ) -> StoveState:
+        """Read common status last, with optional refreshes of slower categories.
+
+        Preferences are fetched on first use and cached for polls that skip them.
+        Diagnostics can be refreshed (True), omitted (False), or reused ("cached").
+        """
+        async with self._request_lock:
+            preferences = self._preferences
+            if include_preferences or preferences is None:
+                preferences = await self._read_many_unlocked(r.PREFERENCE_REGISTERS)
+                self._preferences = preferences
+            if include_diagnostics is True:
+                self._diagnostics = await self._read_many_unlocked(
+                    r.DIAGNOSTIC_REGISTERS
+                )
+            diagnostics = self._diagnostics if include_diagnostics else None
+            values = preferences | await self._read_many_unlocked(
+                r.COMMON_REGISTERS, reuse_active=True
+            )
         power_state = PowerState(int(values["power_state"]))
         fan2, fan3 = r.unpack_fans(int(values["fan_regulation"]))
         off = power_state == PowerState.OFF or not power_state.is_known
@@ -278,10 +335,14 @@ class PelletStove:
             enable_fan=bool(values["enable_fan"]),
             fan2_regulation=fan2,
             fan3_regulation=fan3,
-            last_alarm=int(values["last_alarm"]) if include_diagnostics else None,
-            total_hours=int(values["total_hours"]) if include_diagnostics else None,
-            partial_hours=int(values["partial_hours"]) if include_diagnostics else None,
-            ignition_count=int(values["ignition_count"])
-            if include_diagnostics
-            else None,
+            last_alarm=None if diagnostics is None else int(diagnostics["last_alarm"]),
+            total_hours=None
+            if diagnostics is None
+            else int(diagnostics["total_hours"]),
+            partial_hours=None
+            if diagnostics is None
+            else int(diagnostics["partial_hours"]),
+            ignition_count=None
+            if diagnostics is None
+            else int(diagnostics["ignition_count"]),
         )

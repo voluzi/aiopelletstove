@@ -4,6 +4,20 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project uses
 [Semantic Versioning](https://semver.org/).
 
+## [1.2.0] - 2026-11-30
+
+### Added
+
+- State polls can reuse cached preferences and diagnostics while reading only
+  common status.
+
+### Fixed
+
+- Refresh each requested category before using its values and leave the common
+  category active after polling so WiNET continues to refresh it.
+- Keep category selection and settling under the request lock. Absolute power
+  commands, fan changes, and write readbacks use a fresh sample.
+
 ## [1.1.0] - 2026-11-19
 
 ### Changed
@@ -30,5 +44,6 @@ All notable changes to this project are documented here. The format follows
   reading is outside the usual range. Writes still validate their inputs.
 - Block absolute power toggles for unknown power states and zero stale readings.
 
+[1.2.0]: https://github.com/voluzi/aiopelletstove/tree/v1.2.0
 [1.1.0]: https://github.com/voluzi/aiopelletstove/tree/v1.1.0
 [1.0.0]: https://github.com/voluzi/aiopelletstove/tree/v1.0.0
