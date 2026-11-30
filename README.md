@@ -64,10 +64,11 @@ This applies to routine polls and absolute power commands even if the client
 last selected the same category: the vendor web UI or another client can change
 the board's active category between requests.
 
-For polling every 10 seconds, keep the same `PelletStove` instance. Read all
-categories at startup and when you want to refresh preferences and counters:
+For polling every 10 seconds, create one `PelletStove` at startup and keep
+it for all polls. Start by reading all categories:
 
 ```python
+stove = PelletStove(os.environ["PELLET_STOVE_HOST"])
 state = await stove.async_get_state()
 ```
 
@@ -79,6 +80,9 @@ state = await stove.async_get_state(
     include_preferences=False, include_diagnostics="cached"
 )
 ```
+
+Call `await stove.async_get_state()` again when you want to refresh preferences
+and counters, and `await stove.async_close()` at shutdown.
 
 If preferences have never been read, the client reads them once to fill the
 snapshot. Cached counters are `None` until the first diagnostic refresh.

@@ -6,7 +6,13 @@ import aiohttp
 import pytest
 from aioresponses import CallbackResult
 
-from aiopelletstove import PelletStove, PelletStoveConnectionError, PowerState, client
+from aiopelletstove import (
+    PelletStove,
+    PelletStoveConnectionError,
+    PowerResult,
+    PowerState,
+    client,
+)
 from aiopelletstove import registers as r
 
 URL = "http://stove.example/ajax/get-registers"
@@ -119,20 +125,32 @@ async def test_cached_poll_is_fresh_after_an_external_category_switch(board):
     assert board.active == 2
 
 
-@pytest.mark.parametrize("on", [True, False])
-async def test_absolute_power_ignores_stale_cache_after_external_switch(board, on):
-    board.change(r.POWER_STATE, PowerState.OFF if on else PowerState.RUNNING)
+@pytest.mark.parametrize(
+    "on,cached_state,live_state,expected",
+    [
+        (True, PowerState.OFF, PowerState.RUNNING, PowerResult.UNCHANGED),
+        (False, PowerState.RUNNING, PowerState.OFF, PowerResult.UNCHANGED),
+        (True, PowerState.RUNNING, PowerState.OFF, PowerResult.TOGGLED),
+        (False, PowerState.OFF, PowerState.RUNNING, PowerResult.TOGGLED),
+    ],
+    ids=["already-on", "already-off", "toggle-on", "toggle-off"],
+)
+async def test_absolute_power_ignores_stale_cache_after_external_switch(
+    board, on, cached_state, live_state, expected
+):
+    board.change(r.POWER_STATE, cached_state)
     async with PelletStove("stove.example") as stove:
         board.select(2)
         board.advance(1)
         await stove.async_read(r.POWER_STATE)
         board.select(11)
-        board.change(r.POWER_STATE, PowerState.RUNNING if on else PowerState.OFF)
+        board.change(r.POWER_STATE, live_state)
         board.advance(10)
 
-        await stove.async_set_power(on)
+        outcome = await stove.async_set_power(on)
 
-    assert board.toggles == 0
+    assert outcome.result is expected
+    assert board.toggles == (1 if expected is PowerResult.TOGGLED else 0)
 
 
 async def test_poll_cannot_switch_categories_during_power_decision(board):
