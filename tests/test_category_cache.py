@@ -1,6 +1,8 @@
 import asyncio
 from copy import deepcopy
+from dataclasses import replace
 
+import aiohttp
 import pytest
 from aioresponses import CallbackResult
 
@@ -22,6 +24,7 @@ class CachedBoard:
         self.toggles = 0
         self.fail_category = None
         self.pause_category = None
+        self.write_interruption = None
         self.request_arrived = asyncio.Event()
         self.release_response = asyncio.Event()
 
@@ -67,10 +70,17 @@ class CachedBoard:
             await self.release_response.wait()
         return CallbackResult(payload=sample)
 
-    def write(self, url, *, data, **kwargs):
+    async def write(self, url, *, data, **kwargs):
         for register in r.REGISTERS:
             if register.memory == "eep" and register.reg_id == int(data["regId"]):
                 self.change(register, int(data["value"]))
+                if self.write_interruption == "readback":
+                    self.fail_category = register.category
+                elif self.write_interruption == "acknowledgement":
+                    raise aiohttp.ServerDisconnectedError()
+                elif self.write_interruption == "cancelled":
+                    self.request_arrived.set()
+                    await self.release_response.wait()
                 return CallbackResult(payload={"result": True})
         raise AssertionError(f"Unexpected fake write: {data}")
 
@@ -91,6 +101,21 @@ async def test_state_polls_follow_the_stove_and_leave_common_active(board):
         board.change(r.FAN_SPEED, 123)
         board.advance(10)
         assert (await stove.async_get_state()).fan_speed == 1480
+    assert board.active == 2
+
+
+async def test_cached_poll_is_fresh_after_an_external_category_switch(board):
+    async with PelletStove("stove.example") as stove:
+        assert (await stove.async_get_state()).power_state is PowerState.RUNNING
+        board.select(11)
+        board.change(r.POWER_STATE, PowerState.OFF)
+        board.advance(10)
+
+        state = await stove.async_get_state(
+            include_preferences=False, include_diagnostics="cached"
+        )
+
+    assert state.power_state is PowerState.OFF
     assert board.active == 2
 
 
@@ -138,7 +163,7 @@ async def test_refresh_uses_new_preferences_and_diagnostics(board):
     assert (state.buzzer, state.last_alarm) == (True, 7)
 
 
-async def test_fast_poll_reuses_caches_and_skips_settle_when_ready(board):
+async def test_poll_reuses_preferences_and_diagnostics(board):
     async with PelletStove("stove.example") as stove:
         seeded = await stove.async_get_state(
             include_preferences=False, include_diagnostics="cached"
@@ -151,61 +176,18 @@ async def test_fast_poll_reuses_caches_and_skips_settle_when_ready(board):
         board.change(r.FAN_SPEED, 123)
         board.advance(10)
         board.requests.clear()
-        before = board.now
 
         state = await stove.async_get_state(
             include_preferences=False, include_diagnostics="cached"
         )
 
-        assert board.requests == [2]
-        assert board.now == before
+        assert set(board.requests) == {2}
         assert state.fan_speed == 1480
         assert (state.buzzer, state.last_alarm) == (full.buzzer, full.last_alarm)
-        board.change(r.FAN_SPEED, 98)
-        immediate = await stove.async_get_state(
+        without_diagnostics = await stove.async_get_state(
             include_preferences=False, include_diagnostics=False
         )
-        assert immediate.fan_speed == 1230
-        assert immediate.last_alarm is None
-
-
-@pytest.mark.parametrize("interruption", ["error", "cancel_request", "cancel_settle"])
-async def test_interrupted_category_switch_requires_common_to_settle(
-    board, interruption, monkeypatch
-):
-    async with PelletStove("stove.example") as stove, asyncio.timeout(5):
-        await stove.async_get_state()
-        board.advance(10)
-        if interruption == "error":
-            board.fail_category = 11
-            with pytest.raises(PelletStoveConnectionError):
-                await stove.async_read(r.BUZZER)
-        else:
-
-            async def pause_settle(seconds):
-                board.request_arrived.set()
-                await board.release_response.wait()
-
-            with monkeypatch.context() as timing:
-                if interruption == "cancel_request":
-                    board.pause_category = 11
-                else:
-                    timing.setattr(client, "sleep", pause_settle)
-                read = asyncio.create_task(stove.async_read(r.BUZZER))
-                await board.request_arrived.wait()
-                read.cancel()
-                with pytest.raises(asyncio.CancelledError):
-                    await read
-        assert board.active == 11
-        board.change(r.FAN_SPEED, 123)
-        board.advance(10)
-
-        state = await stove.async_get_state(
-            include_preferences=False, include_diagnostics=False
-        )
-
-    assert state.fan_speed == 1480
-    assert board.active == 2
+        assert without_diagnostics.last_alarm is None
 
 
 async def test_fan_write_preserves_the_live_setting_of_the_other_channel(board):
@@ -225,3 +207,34 @@ async def test_fan_write_preserves_the_live_setting_of_the_other_channel(board):
 async def test_write_readback_waits_for_the_updated_register(board):
     async with PelletStove("stove.example") as stove:
         assert await stove.async_write(r.TARGET_TEMPERATURE, 24) == 24
+
+
+@pytest.mark.parametrize("interruption", ["readback", "acknowledgement", "cancelled"])
+@pytest.mark.parametrize(
+    "register,value",
+    [(r.STANDBY_MODE, False), (replace(r.LAST_ALARM, read_only=False), 7)],
+    ids=["preferences", "diagnostics"],
+)
+async def test_poll_refreshes_after_interrupted_write(
+    board, register, value, interruption
+):
+    async with PelletStove("stove.example") as stove, asyncio.timeout(5):
+        initial = await stove.async_get_state()
+        assert getattr(initial, register.name) != value
+        board.write_interruption = interruption
+        if interruption == "cancelled":
+            async with asyncio.TaskGroup() as group:
+                write = group.create_task(stove.async_write(register, value))
+                await board.request_arrived.wait()
+                write.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await write
+        else:
+            with pytest.raises(PelletStoveConnectionError):
+                await stove.async_write(register, value)
+
+        state = await stove.async_get_state(
+            include_preferences=False, include_diagnostics="cached"
+        )
+
+    assert getattr(state, register.name) == value

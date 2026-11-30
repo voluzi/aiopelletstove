@@ -13,10 +13,13 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
-- Refresh each requested category before using its values and leave the common
-  category active after polling so WiNET continues to refresh it.
+- Select, settle, and read every requested category, including common status
+  on every poll, so a category switch by another reader does not leave polling
+  stuck on stale values. Leave the common category active after polling.
 - Keep category selection and settling under the request lock. Absolute power
   commands, fan changes, and write readbacks use a fresh sample.
+- Invalidate cached preferences or diagnostics before writing to their category
+  so a failed or cancelled write cannot leave the old snapshot in use.
 
 ## [1.1.0] - 2026-11-19
 

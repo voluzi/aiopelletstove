@@ -59,10 +59,10 @@ after a read and 150 ms after a write or power toggle. Polling cannot interrupt
 a command's sequence of requests. Use one client per stove to share the queue.
 
 The WiNET module refreshes only the last requested category in the background.
-To refresh a category, the client selects it, waits 2 seconds, and reads it again.
-An absolute power command always does this, even if this client last selected
-the power category. The request lock is local to the client; the vendor web UI
-or another client can still change the board's active category.
+Every category read selects it, waits 2 seconds, and uses the second sample.
+This applies to routine polls and absolute power commands even if the client
+last selected the same category: the vendor web UI or another client can change
+the board's active category between requests.
 
 For polling every 10 seconds, keep the same `PelletStove` instance. Read all
 categories at startup and when you want to refresh preferences and counters:
@@ -80,10 +80,11 @@ state = await stove.async_get_state(
 )
 ```
 
-The routine poll uses one request if category 2 was this client's last category
-and has had time to settle. If preferences have never been read, the client
-reads them once to fill the snapshot. Cached counters are `None` until the
-first diagnostic refresh.
+If preferences have never been read, the client reads them once to fill the
+snapshot. Cached counters are `None` until the first diagnostic refresh.
+Before a write, the client discards any cached snapshot for that register's
+category. The next poll that uses it refreshes the snapshot even if the write
+failed or was cancelled.
 
 Unknown power codes retain their integer value with a label of
 `unknown_<code>` and `is_known=False`. The enum reports both active heating and

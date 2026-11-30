@@ -15,6 +15,8 @@ from .const import (
     API_KEY_GET_REGISTERS,
     API_KEY_SET_REGISTER,
     API_KEY_TOGGLE_POWER,
+    CATEGORY_DIAGNOSTICS,
+    CATEGORY_PREFERENCES,
 )
 from .exceptions import (
     PelletStoveConnectionError,
@@ -67,9 +69,9 @@ class PelletStove:
         self._timeout = aiohttp.ClientTimeout(total=timeout)
         self._request_lock = asyncio.Lock()
         self._next_request_at = float("-inf")
-        self._active_category: tuple[int, float] | None = None
         self._preferences: dict[str, r.Value] | None = None
         self._diagnostics: dict[str, r.Value] | None = None
+        self._diagnostics_stale = False
 
     async def __aenter__(self) -> Self:
         return self
@@ -87,12 +89,10 @@ class PelletStove:
         if self._owns_session and self._session is not None:
             await self._session.close()
             self._session = None
-            self._active_category = None
 
     async def _post_unlocked(
         self, path: str, data: dict[str, str]
     ) -> dict[str, object]:
-        self._active_category = None
         while (now := monotonic()) < self._next_request_at:
             remaining = self._next_request_at - now
             await sleep(remaining)
@@ -152,21 +152,12 @@ class PelletStove:
         return result
 
     async def _read_category_unlocked(
-        self, category: int, *, reuse_active: bool
+        self, category: int
     ) -> dict[tuple[r.Memory, int], int]:
-        active = self._active_category
-        if (
-            not reuse_active
-            or active is None
-            or active[0] != category
-            or monotonic() - active[1] < _CATEGORY_SETTLE_DELAY
-        ):
-            # The board serves cached rows before refreshing the selected category.
-            await self._fetch_category_unlocked(category)
-            await sleep(_CATEGORY_SETTLE_DELAY)
-        raw = await self._fetch_category_unlocked(category)
-        self._active_category = (category, monotonic())
-        return raw
+        # The board serves cached rows before refreshing the selected category.
+        await self._fetch_category_unlocked(category)
+        await sleep(_CATEGORY_SETTLE_DELAY)
+        return await self._fetch_category_unlocked(category)
 
     @staticmethod
     def _decode_register(
@@ -190,27 +181,24 @@ class PelletStove:
             return await self._read_unlocked(reg)
 
     async def _read_many_unlocked(
-        self, regs: Sequence[r.Register], *, reuse_active: bool = False
+        self, regs: Sequence[r.Register]
     ) -> dict[str, r.Value]:
         raw = {
-            category: await self._read_category_unlocked(
-                category, reuse_active=reuse_active
-            )
+            category: await self._read_category_unlocked(category)
             for category in dict.fromkeys(reg.category for reg in regs)
         }
-        try:
-            return {
-                reg.name: self._decode_register(reg, raw[reg.category]) for reg in regs
-            }
-        except PelletStoveResponseError:
-            self._active_category = None
-            raise
+        return {reg.name: self._decode_register(reg, raw[reg.category]) for reg in regs}
 
     async def _read_unlocked(self, reg: r.Register) -> r.Value:
         return (await self._read_many_unlocked((reg,)))[reg.name]
 
     async def _write_unlocked(self, reg: r.Register, value: r.Value) -> r.Value:
         raw = r.encode(reg, value)
+        if reg.category == CATEGORY_PREFERENCES:
+            self._preferences = None
+        elif reg.category == CATEGORY_DIAGNOSTICS:
+            self._diagnostics = None
+            self._diagnostics_stale = True
         response = await self._post_unlocked(
             "/ajax/set-register",
             {
@@ -222,10 +210,7 @@ class PelletStove:
         )
         if response.get("result") is not True:
             raise PelletStoveResponseError("Write was not acknowledged")
-        readback = await self._read_unlocked(reg)
-        if self._preferences is not None and reg in r.PREFERENCE_REGISTERS:
-            self._preferences[reg.name] = readback
-        return readback
+        return await self._read_unlocked(reg)
 
     async def async_write(self, reg: r.Register, value: r.Value) -> r.Value:
         """Write and return the decoded readback."""
@@ -303,7 +288,7 @@ class PelletStove:
     ) -> StoveState:
         """Read common status last, with optional refreshes of slower categories.
 
-        Preferences are fetched on first use and cached for polls that skip them.
+        Preferences are fetched on first use or after writes to their category.
         Diagnostics can be refreshed (True), omitted (False), or reused ("cached").
         """
         async with self._request_lock:
@@ -311,14 +296,15 @@ class PelletStove:
             if include_preferences or preferences is None:
                 preferences = await self._read_many_unlocked(r.PREFERENCE_REGISTERS)
                 self._preferences = preferences
-            if include_diagnostics is True:
+            if include_diagnostics is True or (
+                include_diagnostics == "cached" and self._diagnostics_stale
+            ):
                 self._diagnostics = await self._read_many_unlocked(
                     r.DIAGNOSTIC_REGISTERS
                 )
+                self._diagnostics_stale = False
             diagnostics = self._diagnostics if include_diagnostics else None
-            values = preferences | await self._read_many_unlocked(
-                r.COMMON_REGISTERS, reuse_active=True
-            )
+            values = preferences | await self._read_many_unlocked(r.COMMON_REGISTERS)
         power_state = PowerState(int(values["power_state"]))
         fan2, fan3 = r.unpack_fans(int(values["fan_regulation"]))
         off = power_state == PowerState.OFF or not power_state.is_known
