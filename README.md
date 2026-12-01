@@ -43,8 +43,8 @@ print(f"Power state: {state.power_state.label}")
 | API | Purpose |
 | --- | --- |
 | `PelletStove(host, *, session=None, timeout=5.0)` | Create a client for a hostname or address with optional port. |
-| `async_get_state(include_diagnostics=True)` | Read common status and preferences into an immutable `StoveState`. Set `include_diagnostics=False` to skip alarm and usage counters; those fields will be `None`. |
-| `async_read(register)`, `async_read_many(registers)` | Read and decode registers. Batch reads issue one request per register category. |
+| `async_get_state(*, include_diagnostics=True, include_preferences=True)` | Read an immutable `StoveState`, refreshing common status last. Set `include_preferences=False` to reuse preferences after their first read. Set `include_diagnostics=False` to omit the counters (`None`), or `include_diagnostics="cached"` to reuse the last counters if available. |
+| `async_read(register)`, `async_read_many(registers)` | Refresh and decode registers, grouping batch reads by category. |
 | `async_write(register, value)` | Validate and write a register, then return the decoded readback. |
 | `async_set_power(on)` | Toggle only when the reported state requires it and return a `PowerCommandOutcome` (`toggled`, `unchanged`, or `blocked`, plus the state read under the request lock). Unknown states and `TOGGLE_BLOCKED_STATES` (final cleaning, standby, alarms) block toggles. The stove typically reports the new power state a minute or more after a toggle and keeps the old state until then, so do not repeat the command in that window: a second toggle cancels the first. `PelletStovePowerOutcomeUnknownError` means the toggle was sent without a readable acknowledgement. |
 | `async_toggle_power()` | Send the raw toggle command. Prefer `async_set_power` when you know the desired state. |
@@ -57,6 +57,38 @@ The caller remains responsible for an injected `aiohttp.ClientSession`.
 Each client sends one request at a time, with an idle gap of at least 100 ms
 after a read and 150 ms after a write or power toggle. Polling cannot interrupt
 a command's sequence of requests. Use one client per stove to share the queue.
+
+The WiNET module refreshes only the last requested category in the background.
+Every category read selects it, waits 2 seconds, and uses the second sample.
+This applies to routine polls and absolute power commands even if the client
+last selected the same category: the vendor web UI or another client can change
+the board's active category between requests.
+
+For polling every 10 seconds, create one `PelletStove` at startup and keep
+it for all polls. Start by reading all categories:
+
+```python
+stove = PelletStove(os.environ["PELLET_STOVE_HOST"])
+state = await stove.async_get_state()
+```
+
+For routine polls between those refreshes, read only category 2 and reuse the
+last preferences and counters:
+
+```python
+state = await stove.async_get_state(
+    include_preferences=False, include_diagnostics="cached"
+)
+```
+
+Call `await stove.async_get_state()` again when you want to refresh preferences
+and counters, and `await stove.async_close()` at shutdown.
+
+If preferences have never been read, the client reads them once to fill the
+snapshot. Cached counters are `None` until the first diagnostic refresh.
+Before a write, the client discards any cached snapshot for that register's
+category. The next poll that uses it refreshes the snapshot even if the write
+failed or was cancelled.
 
 Unknown power codes retain their integer value with a label of
 `unknown_<code>` and `is_known=False`. The enum reports both active heating and
