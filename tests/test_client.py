@@ -167,28 +167,37 @@ async def test_off_state_zeroes_stale_values(http, frames):
     assert state.total_hours is None
 
 
-@pytest.mark.parametrize("state", range(10))
-@pytest.mark.parametrize("on", [True, False])
-async def test_absolute_power_only_toggles_when_needed(http, state, on):
-    http.post(URL, payload={"ram": [[0, 33, state]], "eep": []}, repeat=2)
-    blocked = state in {6, 7, 8, 9}
-    should_toggle = not blocked and ((state in {1, 2, 3, 4, 5}) != on)
-    if should_toggle:
+@pytest.mark.parametrize(
+    "state,turn_on,turn_off",
+    [
+        (PowerState.OFF, PowerResult.TOGGLED, PowerResult.UNCHANGED),
+        (PowerState.AWAITING_FLAME_1, PowerResult.UNCHANGED, PowerResult.TOGGLED),
+        (PowerState.AWAITING_FLAME_2, PowerResult.UNCHANGED, PowerResult.TOGGLED),
+        (PowerState.LIGHTING, PowerResult.UNCHANGED, PowerResult.TOGGLED),
+        (PowerState.RUNNING, PowerResult.UNCHANGED, PowerResult.TOGGLED),
+        (PowerState.ASHPAN_CLEANING, PowerResult.UNCHANGED, PowerResult.TOGGLED),
+        (PowerState.FINAL_CLEANING, PowerResult.BLOCKED, PowerResult.BLOCKED),
+        (PowerState.STANDBY, PowerResult.BLOCKED, PowerResult.BLOCKED),
+        (PowerState.ALARM, PowerResult.BLOCKED, PowerResult.TOGGLED),
+        (PowerState.ALARM_MEMORY, PowerResult.BLOCKED, PowerResult.TOGGLED),
+    ],
+)
+@pytest.mark.parametrize("on", [True, False], ids=["on", "off"])
+async def test_absolute_power_only_toggles_when_needed(
+    http, state, on, turn_on, turn_off
+):
+    http.post(URL, payload={"ram": [[0, 33, int(state)]], "eep": []}, repeat=2)
+    expected = turn_on if on else turn_off
+    if expected == PowerResult.TOGGLED:
         http.post(URL, payload={"result": True})
     async with PelletStove("stove.example") as stove:
         outcome = await stove.async_set_power(on)
     assert outcome.state == state
-    assert outcome.result == (
-        PowerResult.BLOCKED
-        if blocked
-        else PowerResult.TOGGLED
-        if should_toggle
-        else PowerResult.UNCHANGED
-    )
+    assert outcome.result == expected
     calls = [call for group in http.requests.values() for call in group]
-    assert len(calls) == 2 + should_toggle
-    if should_toggle:
-        assert calls[-1].kwargs["data"] == {"key": "022"}
+    assert [call.kwargs["data"]["key"] for call in calls] == (
+        ["020", "020", "022"] if expected == PowerResult.TOGGLED else ["020", "020"]
+    )
 
 
 @pytest.mark.parametrize(

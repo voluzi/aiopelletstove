@@ -4,6 +4,13 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project uses
 [Semantic Versioning](https://semver.org/).
 
+## [1.3.0] - 2026-12-02
+
+### Added
+
+- Allow `async_set_power(False)` to reset an alarm or alarm memory and start
+  final cleaning. Turning on remains blocked in both alarm states.
+
 ## [1.2.0] - 2026-11-30
 
 ### Added
@@ -47,6 +54,7 @@ All notable changes to this project are documented here. The format follows
   reading is outside the usual range. Writes still validate their inputs.
 - Block absolute power toggles for unknown power states and zero stale readings.
 
+[1.3.0]: https://github.com/voluzi/aiopelletstove/tree/v1.3.0
 [1.2.0]: https://github.com/voluzi/aiopelletstove/tree/v1.2.0
 [1.1.0]: https://github.com/voluzi/aiopelletstove/tree/v1.1.0
 [1.0.0]: https://github.com/voluzi/aiopelletstove/tree/v1.0.0
