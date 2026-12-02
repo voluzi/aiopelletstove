@@ -48,13 +48,11 @@ ON_STATES = frozenset(
         PowerState.ASHPAN_CLEANING,
     }
 )
-# States in which the effect of the power toggle is undocumented or unsafe.
+# States that block toggles in either direction.
 TOGGLE_BLOCKED_STATES = frozenset(
     {
         PowerState.FINAL_CLEANING,
         PowerState.STANDBY,
-        PowerState.ALARM,
-        PowerState.ALARM_MEMORY,
     }
 )
 

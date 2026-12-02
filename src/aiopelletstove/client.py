@@ -234,6 +234,8 @@ class PelletStove:
         """Toggle only when needed, judged from a fresh read under the lock.
 
         No toggle is sent for unknown states or ``TOGGLE_BLOCKED_STATES``.
+        In alarm or alarm memory, switching off sends a toggle to reset the
+        alarm and start final cleaning; switching on is blocked.
         ``TOGGLED`` means the stove acknowledged the toggle; it typically
         reports the new power state a minute or more later, and the register
         keeps the old state until then. Callers must not repeat the command in
@@ -248,7 +250,10 @@ class PelletStove:
             state = PowerState(int(await self._read_unlocked(r.POWER_STATE)))
             if not state.is_known or state in TOGGLE_BLOCKED_STATES:
                 return PowerCommandOutcome(PowerResult.BLOCKED, state)
-            if state.is_on == on:
+            if state in (PowerState.ALARM, PowerState.ALARM_MEMORY):
+                if on:
+                    return PowerCommandOutcome(PowerResult.BLOCKED, state)
+            elif state.is_on == on:
                 return PowerCommandOutcome(PowerResult.UNCHANGED, state)
             try:
                 await self._toggle_unlocked()
