@@ -6,8 +6,10 @@ from aioresponses import CallbackResult
 
 from aiopelletstove import (
     PelletStove,
+    PelletStoveAuthError,
     PelletStoveConnectionError,
     PelletStovePowerOutcomeUnknownError,
+    PelletStoveReadOnlyError,
     PelletStoveRejectedError,
     PelletStoveResponseError,
     PelletStoveValueError,
@@ -19,6 +21,7 @@ from aiopelletstove import registers as r
 
 URL = "http://stove.example/ajax/get-registers"
 SET_URL = "http://stove.example/ajax/set-register"
+LOGIN_URL = "http://stove.example/ajax/login"
 
 
 @pytest.fixture(autouse=True)
@@ -155,6 +158,168 @@ async def test_concurrent_read_cannot_interleave_with_command(
     async with PelletStove("stove.example") as stove, asyncio.timeout(5):
         await asyncio.gather(command(stove, *args), concurrent_read(stove))
     assert requests == expected + [("020", "5")] * 2
+
+
+@pytest.mark.parametrize("levels", [(1, 1), (0, 1, 1), (1, 0, 1), (0, 0)])
+async def test_technical_read_retries_expired_auth_once(http, levels):
+    calls = []
+    auth_levels = iter(levels)
+
+    def login(url, **kwargs):
+        calls.append(kwargs["data"])
+        return CallbackResult(payload={"logged": True})
+
+    def read(url, **kwargs):
+        calls.append(kwargs["data"])
+        if next(auth_levels) == 0:
+            return CallbackResult(payload={"authLevel": 0, "result": False})
+        return CallbackResult(
+            payload={"authLevel": 1, "eep": [[1, 0x35, 7], [1, 0x36, 11]]}
+        )
+
+    http.post(LOGIN_URL, callback=login, repeat=True)
+    http.post(URL, callback=read, repeat=True)
+    async with PelletStove("stove.example", pin="1234") as stove:
+        if levels[-1] == 0:
+            with pytest.raises(PelletStoveAuthError):
+                await stove.async_read_many(r.RESELLER_REGISTERS)
+        else:
+            assert await stove.async_read_many(r.RESELLER_REGISTERS) == {
+                "pellet_type": -2,
+                "chimney_type": 2,
+            }
+    assert calls == [{"pin": "1234"}, {"key": "020", "category": "9"}] * len(levels)
+
+
+async def test_technical_reads_authenticate_each_refresh(http, request_clock):
+    clock, _ = request_clock
+    reads = []
+    samples = iter((10, 11, 11, 12))
+
+    def read(url, **kwargs):
+        reads.append(clock())
+        return CallbackResult(
+            payload={"authLevel": 1, "eep": [[1, 0x36, next(samples)]]}
+        )
+
+    http.post(LOGIN_URL, payload={"logged": True}, repeat=True)
+    http.post(URL, callback=read, repeat=True)
+    async with PelletStove("stove.example", pin="1234") as stove:
+        assert await stove.async_read(r.CHIMNEY_TYPE) == 2
+        assert await stove.async_read(r.CHIMNEY_TYPE) == 3
+    assert (
+        sum(
+            len(calls)
+            for key, calls in http.requests.items()
+            if str(key[1]) == LOGIN_URL
+        )
+        == 4
+    )
+    assert reads[1] - reads[0] >= 2
+    assert reads[3] - reads[2] >= 2
+
+
+async def test_rejected_installer_pin_does_not_fetch_registers(http):
+    http.post(LOGIN_URL, payload={"logged": False})
+    async with PelletStove("stove.example", pin="1234") as stove:
+        with pytest.raises(PelletStoveAuthError):
+            await stove.async_read(r.CHIMNEY_TYPE)
+    assert {str(key[1]) for key in http.requests} == {LOGIN_URL}
+
+
+async def test_technical_read_reports_missing_auth_level(http):
+    http.post(LOGIN_URL, payload={"logged": True}, repeat=True)
+    http.post(URL, payload={"eep": [[1, 0x36, 9]]}, repeat=True)
+    async with PelletStove("stove.example", pin="1234") as stove:
+        with pytest.raises(PelletStoveAuthError, match="missing authLevel"):
+            await stove.async_read(r.CHIMNEY_TYPE)
+
+
+@pytest.mark.parametrize("write", [False, True])
+async def test_technical_register_requires_pin(http, write):
+    async with PelletStove("stove.example") as stove:
+        with pytest.raises(PelletStoveAuthError):
+            if write:
+                await stove.async_write(r.CHIMNEY_TYPE, 0)
+            else:
+                await stove.async_read(r.CHIMNEY_TYPE)
+    assert not http.requests
+
+
+async def test_unmapped_technical_writes_do_not_reach_stove(http):
+    async with PelletStove("stove.example", pin="1234") as stove:
+        for register in r.EXTRACTOR_REGISTERS + r.FACTORY_REGISTERS:
+            assert register.minimum is not None
+            with pytest.raises(PelletStoveReadOnlyError, match=register.name):
+                await stove.async_write(register, register.minimum)
+    assert not http.requests
+
+
+@pytest.mark.parametrize("levels", [(1,), (0, 1), (0, 0)])
+async def test_technical_write_retries_expired_auth_once(http, levels):
+    calls = []
+    auth_levels = iter(levels)
+
+    def login(url, **kwargs):
+        calls.append(kwargs["data"])
+        return CallbackResult(payload={"logged": True})
+
+    def write(url, **kwargs):
+        calls.append(kwargs["data"])
+        if next(auth_levels) == 0:
+            return CallbackResult(payload={"result": False, "authLevel": 0})
+        return CallbackResult(payload={"result": True})
+
+    def read(url, **kwargs):
+        calls.append(kwargs["data"])
+        return CallbackResult(payload={"authLevel": 1, "eep": [[1, 0x36, 0]]})
+
+    http.post(LOGIN_URL, callback=login, repeat=True)
+    http.post(SET_URL, callback=write, repeat=True)
+    http.post(URL, callback=read, repeat=True)
+    async with PelletStove("stove.example", pin="1234") as stove:
+        with pytest.raises(PelletStoveValueError):
+            await stove.async_write(r.CHIMNEY_TYPE, -10)
+        if levels[-1] == 0:
+            with pytest.raises(PelletStoveAuthError):
+                await stove.async_write(r.CHIMNEY_TYPE, -9)
+        else:
+            assert await stove.async_write(r.CHIMNEY_TYPE, -9) == -9
+    expected = [
+        {"pin": "1234"},
+        {"key": "002", "memory": "1", "regId": "54", "value": "0"},
+    ] * len(levels)
+    if levels[-1] == 1:
+        expected += [
+            {"pin": "1234"},
+            {"key": "020", "category": "9"},
+        ] * 2
+    assert calls == expected
+
+
+async def test_level_zero_poll_does_not_interrupt_technical_auth(http, frames):
+    calls = []
+
+    async def login(url, **kwargs):
+        calls.append("login")
+        await asyncio.sleep(0)
+        return CallbackResult(payload={"logged": True})
+
+    def read(url, **kwargs):
+        category = kwargs["data"]["category"]
+        calls.append(category)
+        if category == "9":
+            return CallbackResult(payload={"authLevel": 1, "eep": [[1, 0x36, 9]]})
+        return CallbackResult(payload=frames[2])
+
+    http.post(LOGIN_URL, callback=login, repeat=True)
+    http.post(URL, callback=read, repeat=True)
+    async with PelletStove("stove.example", pin="1234") as stove:
+        technical, common = await asyncio.gather(
+            stove.async_read(r.CHIMNEY_TYPE), stove.async_read(r.AIR_TEMPERATURE)
+        )
+    assert (technical, common) == (0, 21.5)
+    assert calls == ["login", "9", "login", "9", "2", "2"]
 
 
 async def test_off_state_zeroes_stale_values(http, frames):

@@ -8,3 +8,5 @@ __pycache__/
 htmlcov/
 dist/
 *.egg-info/
+/register-spec.json
+/REVIEW.diff
