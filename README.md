@@ -42,7 +42,7 @@ print(f"Power state: {state.power_state.label}")
 
 | API | Purpose |
 | --- | --- |
-| `PelletStove(host, *, session=None, timeout=5.0)` | Create a client for a hostname or address with optional port. |
+| `PelletStove(host, *, session=None, timeout=5.0, pin=None)` | Create a client for a hostname or address with optional port and installer PIN. |
 | `async_get_state(*, include_diagnostics=True, include_preferences=True)` | Read an immutable `StoveState`, refreshing common status last. Set `include_preferences=False` to reuse preferences after their first read. Set `include_diagnostics=False` to omit the counters (`None`), or `include_diagnostics="cached"` to reuse the last counters if available. |
 | `async_read(register)`, `async_read_many(registers)` | Refresh and decode registers, grouping batch reads by category. |
 | `async_write(register, value)` | Validate and write a register, then return the decoded readback. |
@@ -97,11 +97,35 @@ temperature, and fan speed. A fan channel with an unsupported code is `None`;
 the client refuses a write that would overwrite an unknown setting on the
 other channel.
 
+### Technical registers
+
+Pass the installer PIN as a string to access level-1 settings through the same
+register methods. `EXTRACTOR_REGISTERS` and `FACTORY_REGISTERS` are read-only
+until their settings are mapped against the panel. `CANALIZATION_REGISTERS`,
+`TECHNICIAN_REGISTERS` (addresses `0x25`–`0x2F`), and `RESELLER_REGISTERS`
+are readable and writable. All five groups and the combined
+`TECHNICAL_REGISTERS` tuple are available from `aiopelletstove`. Individual
+definitions are in `aiopelletstove.registers`.
+
+Category 6 addresses `0x3D` and `0x3E` are exposed as fan 3 speed settings. On
+stoves with a mechanical cleaner, those addresses control cleaner cadence and
+duration. Technician addresses `0x30`–`0x34` are omitted because their meanings
+vary by model.
+
+The client logs in before each technical request, including both requests in a
+category refresh, and retries a request once if authentication expires.
+Technical reads always refresh the category. Login and the next request must
+share a keep-alive connection; a session that uses `force_close=True` breaks
+authentication. Standard registers do not require a PIN. Register writes
+validate the requested value against the register's range and encodable steps.
+The clock, chrono schedules, and test output actuators are not supported.
+
 ## Errors
 
 | Error | Meaning |
 | --- | --- |
 | `PelletStoveError` | Base class for client and protocol errors |
+| `PelletStoveAuthError` | Missing or rejected installer PIN, missing authentication level, or an expired authentication window after retry |
 | `PelletStoveConnectionError` | HTTP transport failure or timeout |
 | `PelletStoveResponseError` | Malformed, incomplete, or rejected response |
 | `PelletStoveRejectedError` | Explicit rejection by the stove; a `PelletStoveResponseError` |
@@ -117,9 +141,8 @@ Requires Python **3.11 or later** and `aiohttp>=3.9,<4`. CI tests Python 3.11,
 The stove's Wi-Fi module and firmware must expose the local HTTP form API
 and the RAM and EEPROM registers defined in this package. Compatibility
 depends on the register layout; the package does not verify models by name.
-Requests use plain HTTP with no login handshake or internal retries. A
-timeout applies to each request, so operations spanning several categories
-can take longer than one timeout.
+Requests use plain HTTP. A timeout applies to each request, so operations
+spanning several categories can take longer than one timeout.
 
 ## Contributing
 

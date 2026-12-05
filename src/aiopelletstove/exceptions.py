@@ -9,6 +9,10 @@ class PelletStoveConnectionError(PelletStoveError):
     """Transport failure or timeout."""
 
 
+class PelletStoveAuthError(PelletStoveError):
+    """Installer authentication is missing, rejected, or expired."""
+
+
 class PelletStoveResponseError(PelletStoveError):
     """Malformed, incomplete, or rejected device response."""
 

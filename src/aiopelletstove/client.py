@@ -17,8 +17,10 @@ from .const import (
     API_KEY_TOGGLE_POWER,
     CATEGORY_DIAGNOSTICS,
     CATEGORY_PREFERENCES,
+    LEVEL_1_CATEGORIES,
 )
 from .exceptions import (
+    PelletStoveAuthError,
     PelletStoveConnectionError,
     PelletStovePowerOutcomeUnknownError,
     PelletStoveRejectedError,
@@ -48,6 +50,7 @@ class PelletStove:
         *,
         session: aiohttp.ClientSession | None = None,
         timeout: float = 5.0,
+        pin: str | None = None,
     ) -> None:
         try:
             url = URL(f"http://{host}")
@@ -67,6 +70,7 @@ class PelletStove:
         self._session = session
         self._owns_session = session is None
         self._timeout = aiohttp.ClientTimeout(total=timeout)
+        self._pin = pin
         self._request_lock = asyncio.Lock()
         self._next_request_at = float("-inf")
         self._preferences: dict[str, r.Value] | None = None
@@ -90,7 +94,7 @@ class PelletStove:
             await self._session.close()
             self._session = None
 
-    async def _post_unlocked(
+    async def _send_unlocked(
         self, path: str, data: dict[str, str]
     ) -> dict[str, object]:
         while (now := monotonic()) < self._next_request_at:
@@ -120,6 +124,43 @@ class PelletStove:
             self._next_request_at = monotonic() + gap
         if not isinstance(payload, dict):
             raise PelletStoveResponseError("Invalid stove response")
+        return payload
+
+    def _require_pin(self) -> str:
+        if self._pin is None:
+            raise PelletStoveAuthError("An installer PIN is required")
+        return self._pin
+
+    async def _ensure_auth(self) -> None:
+        payload = await self._send_unlocked("/ajax/login", {"pin": self._require_pin()})
+        if payload.get("logged") is not True:
+            raise PelletStoveAuthError("Installer PIN rejected")
+
+    async def _post_authenticated_unlocked(
+        self, path: str, data: dict[str, str]
+    ) -> dict[str, object]:
+        for _ in range(2):
+            await self._ensure_auth()
+            payload = await self._send_unlocked(path, data)
+            level = payload.get("authLevel")
+            if path == "/ajax/get-registers":
+                if "authLevel" not in payload:
+                    raise PelletStoveAuthError("Register response is missing authLevel")
+                if type(level) is not int or level < 0:
+                    raise PelletStoveResponseError(
+                        "Invalid authLevel in register response"
+                    )
+            if type(level) is not int or level != 0:
+                return payload
+        raise PelletStoveAuthError("Installer authentication expired")
+
+    async def _post_unlocked(
+        self, path: str, data: dict[str, str], *, requires_auth: bool = False
+    ) -> dict[str, object]:
+        if requires_auth:
+            payload = await self._post_authenticated_unlocked(path, data)
+        else:
+            payload = await self._send_unlocked(path, data)
         if payload.get("result") is False:
             raise PelletStoveRejectedError("Stove rejected the request")
         return payload
@@ -133,6 +174,7 @@ class PelletStove:
                 "key": API_KEY_GET_REGISTERS,
                 "category": str(category),
             },
+            requires_auth=category in LEVEL_1_CATEGORIES,
         )
         result: dict[tuple[r.Memory, int], int] = {}
         for memory in ("ram", "eep"):
@@ -183,9 +225,12 @@ class PelletStove:
     async def _read_many_unlocked(
         self, regs: Sequence[r.Register]
     ) -> dict[str, r.Value]:
+        categories = dict.fromkeys(reg.category for reg in regs)
+        if not LEVEL_1_CATEGORIES.isdisjoint(categories):
+            self._require_pin()
         raw = {
             category: await self._read_category_unlocked(category)
-            for category in dict.fromkeys(reg.category for reg in regs)
+            for category in categories
         }
         return {reg.name: self._decode_register(reg, raw[reg.category]) for reg in regs}
 
@@ -193,6 +238,9 @@ class PelletStove:
         return (await self._read_many_unlocked((reg,)))[reg.name]
 
     async def _write_unlocked(self, reg: r.Register, value: r.Value) -> r.Value:
+        requires_auth = reg.category in LEVEL_1_CATEGORIES
+        if requires_auth:
+            self._require_pin()
         raw = r.encode(reg, value)
         if reg.category == CATEGORY_PREFERENCES:
             self._preferences = None
@@ -207,6 +255,7 @@ class PelletStove:
                 "regId": str(reg.reg_id),
                 "value": str(raw),
             },
+            requires_auth=requires_auth,
         )
         if response.get("result") is not True:
             raise PelletStoveResponseError("Write was not acknowledged")

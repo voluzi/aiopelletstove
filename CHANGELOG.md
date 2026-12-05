@@ -4,6 +4,15 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project uses
 [Semantic Versioning](https://semver.org/).
 
+## [1.4.0] - 2026-12-05
+
+### Added
+
+- Optional installer PIN authentication for reading and writing technical
+  registers, with one retry for an expired authentication window.
+- Writable canalization, reseller, and unambiguous technician registers.
+  Extractor and factory registers are read-only until mapped against the panel.
+
 ## [1.3.0] - 2026-12-02
 
 ### Added
@@ -54,6 +63,7 @@ All notable changes to this project are documented here. The format follows
   reading is outside the usual range. Writes still validate their inputs.
 - Block absolute power toggles for unknown power states and zero stale readings.
 
+[1.4.0]: https://github.com/voluzi/aiopelletstove/tree/v1.4.0
 [1.3.0]: https://github.com/voluzi/aiopelletstove/tree/v1.3.0
 [1.2.0]: https://github.com/voluzi/aiopelletstove/tree/v1.2.0
 [1.1.0]: https://github.com/voluzi/aiopelletstove/tree/v1.1.0

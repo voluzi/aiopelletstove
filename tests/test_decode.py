@@ -35,6 +35,7 @@ def test_decode_transforms(reg, raw, expected):
         (r.BUZZER, 2),
         (r.FAN_REGULATION, 256),
         (r.FAN_REGULATION, 7),
+        (r.DELTA_ON_OFF_AUTO, 1.25),
     ],
 )
 def test_invalid_write_values(reg, value):
@@ -50,6 +51,20 @@ def test_read_only_rejection():
 def test_inverse_transform():
     register = replace(r.FAN_SPEED, read_only=False)
     assert encode(register, 860) == 61
+
+
+@pytest.mark.parametrize(
+    "register,raw,value",
+    [
+        (replace(r.SCREW_POWER1, read_only=False), 3, 0.3),
+        (r.CHIMNEY_TYPE, 2, -7),
+        (replace(r.MINIMUM_THRESHOL, read_only=False), 52, 82),
+        (r.DELTA_ON_OFF_AUTO, 3, 1.5),
+    ],
+)
+def test_technical_register_transforms(register, raw, value):
+    assert decode(register, raw) == value
+    assert encode(register, value) == raw
 
 
 @pytest.mark.parametrize("fan2", list(FanRegulation))
